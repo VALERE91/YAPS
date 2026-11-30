@@ -138,6 +138,24 @@ impl Rng {
     }
 }
 
+/// `--screenshot <path>`: saves one screenshot of the window after 10 s (for figures).
+pub fn screenshot(
+    time: bevy::prelude::Res<bevy::prelude::Time>,
+    mut done: bevy::prelude::Local<bool>,
+    mut commands: bevy::prelude::Commands,
+) {
+    use bevy::render::view::screenshot::{Screenshot, save_to_disk};
+    if *done || time.elapsed_secs() < 10.0 {
+        return;
+    }
+    *done = true;
+    if let Some(path) = arg("--screenshot") {
+        commands
+            .spawn(Screenshot::primary_window())
+            .observe(save_to_disk(path));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

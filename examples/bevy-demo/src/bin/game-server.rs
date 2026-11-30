@@ -85,7 +85,7 @@ fn main() {
         .insert_resource(Net(net))
         .insert_resource(sim)
         .add_systems(Startup, setup)
-        .add_systems(Update, (network, draw, hud))
+        .add_systems(Update, (network, draw, hud, bevy_demo::screenshot))
         .add_systems(FixedUpdate, simulate)
         .run();
 }
