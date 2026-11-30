@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>pubsub demo: browser player</title>
+  <!-- Trunk builds crates/pubsub-web to WebAssembly and exposes it as window.wasmBindings. -->
+  <link data-trunk rel="rust" href="../../crates/pubsub-web/Cargo.toml" data-wasm-opt="0">
+  <style>
+    body { margin: 0; background: #0d0f14; color: #cdd3de; font: 14px system-ui, sans-serif; }
+    main { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 12px; }
+    canvas { background: #0d0f14; border: 1px solid #2a2f3a; }
+    #status { min-height: 1.4em; }
+  </style>
+</head>
+<body>
+<main>
+  <canvas id="view" width="640" height="640" aria-label="Game view: your player and what relevancy delivers"></canvas>
+  <div id="status" role="status">Loading…</div>
+  <div>Move with WASD or the arrow keys. Same world as the native players: only what the
+    broker's relevancy sends is drawn.</div>
+</main>
+<script type="module">
+// The bevy-demo game-client protocol (examples/bevy-demo/src/lib.rs), in the browser:
+// topics player/<id> and ai/<n> carry positions (two f32 LE), input/<id> takes our direction
+// (two i8, unreliable), seen/<id> takes the aliases we are subscribed to (u32 LE, reliable).
+const RADIUS = 250, VIEW = RADIUS * 3.6, TICK_MS = 50;
+const params = new URLSearchParams(location.search);
+const url = `https://${params.get("wt") ?? "127.0.0.1:4434"}/`;
+const hash = params.get("hash") ?? "";
+const status = document.getElementById("status");
+const ctx = document.getElementById("view").getContext("2d");
+
+const remotes = new Map(); // topic -> {kind, target, shown}
+let me = 0, input = null, seen = null, seenDirty = false, player = null;
+const keys = new Set();
+addEventListener("keydown", e => keys.add(e.key.toLowerCase()));
+addEventListener("keyup", e => keys.delete(e.key.toLowerCase()));
+
+function onEvent(e) {
+  if (e.kind === "discovered") {
+    const [prefix, id] = e.name.split("/");
+    if (prefix === "input" && id === String(me)) { input = e; return; }
+    if (prefix === "seen" && id === String(me)) { seen = e; seenDirty = true; return; }
+    const kind = prefix === "ai" ? "ai" : prefix !== "player" ? null : id === String(me) ? "me" : "player";
+    if (kind) { remotes.set(e.topic, { kind, target: null, shown: null }); seenDirty = true; }
+  } else if (e.kind === "lost") {
+    if (remotes.delete(e.topic)) seenDirty = true;
+  } else if (e.kind === "message") {
+    const r = remotes.get(e.topic);
+    if (r && e.payload.length === 8) {
+      const v = new DataView(e.payload.buffer, e.payload.byteOffset, 8);
+      r.target = { x: v.getFloat32(0, true), y: v.getFloat32(4, true) };
+    }
+  } else if (e.kind === "disconnected") {
+    status.textContent = `Disconnected: ${e.reason}`;
+    player = null;
+  }
+}
+
+function tick() {
+  if (!player) return;
+  const k = (...ks) => ks.some(x => keys.has(x)) ? 1 : 0;
+  const dx = k("d", "arrowright") - k("a", "arrowleft");
+  const dy = k("w", "arrowup") - k("s", "arrowdown");
+  if (input) player.publish(input.topic, new Uint8Array([dx * 127 & 255, dy * 127 & 255]), input.reliable);
+  if (seen && seenDirty) {
+    const b = new DataView(new ArrayBuffer(4 * remotes.size));
+    [...remotes.keys()].forEach((t, i) => b.setUint32(4 * i, t, true));
+    player.publish(seen.topic, new Uint8Array(b.buffer), seen.reliable);
+    seenDirty = false;
+  }
+}
+
+function draw() {
+  for (const r of remotes.values()) {
+    if (!r.target) continue;
+    r.shown = r.shown ? { x: r.shown.x + (r.target.x - r.shown.x) * 0.25, y: r.shown.y + (r.target.y - r.shown.y) * 0.25 } : r.target;
+  }
+  const mine = [...remotes.values()].find(r => r.kind === "me")?.shown ?? { x: 0, y: 0 };
+  const s = 640 / VIEW;
+  const px = p => [320 + (p.x - mine.x) * s, 320 - (p.y - mine.y) * s];
+  ctx.clearRect(0, 0, 640, 640);
+  ctx.strokeStyle = "#2f3646";
+  ctx.beginPath(); ctx.arc(320, 320, RADIUS * s, 0, 2 * Math.PI); ctx.stroke();
+  for (const r of remotes.values()) {
+    if (!r.shown) continue;
+    const [x, y] = px(r.shown);
+    ctx.fillStyle = r.kind === "me" ? "#5ad17a" : r.kind === "player" ? "#5aa0f0" : "#8a909c";
+    ctx.beginPath(); ctx.arc(x, y, r.kind === "ai" ? 4 : 7, 0, 2 * Math.PI); ctx.fill();
+  }
+  if (player) status.textContent = `Browser player ${me} over WebTransport: ${remotes.size} topics in view`;
+  requestAnimationFrame(draw);
+}
+
+addEventListener("TrunkApplicationStarted", async () => {
+  try {
+    status.textContent = `Connecting to ${url}…`;
+    player = await window.wasmBindings.WebPlayer.connect(url, hash, onEvent);
+    me = player.id;
+    setInterval(tick, TICK_MS);
+    requestAnimationFrame(draw);
+  } catch (err) {
+    status.textContent = `Could not connect: ${err}`;
+  }
+});
+</script>
+</body>
+</html>

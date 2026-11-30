@@ -1,5 +1,7 @@
 # Rust build output (workspace, examples, fuzz)
 target/
+# Trunk output of the web demo
+/examples/web-demo/dist/
 
 # Fuzzing
 /fuzz/corpus/
