@@ -89,13 +89,17 @@ impl Session for quinn::Connection {
         quinn::Connection::open_uni(self).await.map_err(|_| Closed)
     }
     async fn accept_uni(&self) -> Result<Self::Recv, Closed> {
-        quinn::Connection::accept_uni(self).await.map_err(|_| Closed)
+        quinn::Connection::accept_uni(self)
+            .await
+            .map_err(|_| Closed)
     }
     async fn accept_bi(&self) -> Result<(Self::Send, Self::Recv), Closed> {
         quinn::Connection::accept_bi(self).await.map_err(|_| Closed)
     }
     async fn read_datagram(&self) -> Result<Bytes, Closed> {
-        quinn::Connection::read_datagram(self).await.map_err(|_| Closed)
+        quinn::Connection::read_datagram(self)
+            .await
+            .map_err(|_| Closed)
     }
     fn send_datagram(&self, d: Bytes) {
         let _ = quinn::Connection::send_datagram(self, d);
@@ -188,7 +192,9 @@ mod wt {
 
     impl SendStream for w::SendStream {
         async fn write_all(&mut self, buf: &[u8]) -> Result<(), WriteError> {
-            w::SendStream::write_all(self, buf).await.map_err(|e| wt_write(&e))
+            w::SendStream::write_all(self, buf)
+                .await
+                .map_err(|e| wt_write(&e))
         }
         async fn write_all_chunks(&mut self, bufs: &mut [Bytes]) -> Result<(), WriteError> {
             w::SendStream::write_all_chunks(self, bufs)
