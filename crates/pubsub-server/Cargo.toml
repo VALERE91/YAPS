@@ -12,6 +12,8 @@ workspace = true
 [features]
 # Serve clients over Valve GameNetworkingSockets too (C++ build: cmake, protobuf, OpenSSL).
 gns = ["pubsub-net/gns"]
+# Serve browsers over WebTransport (HTTP/3) on a second UDP port.
+webtransport = ["pubsub-net/webtransport", "dep:web-transport-quinn", "dep:ring", "dep:time"]
 
 [dependencies]
 pubsub-proto.workspace = true
@@ -30,3 +32,15 @@ serde.workspace = true
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+web-transport-quinn = { version = "0.14", optional = true }
+# SHA-256 of the certificate, for browsers' serverCertificateHashes.
+ring = { version = "0.17", optional = true }
+# Validity of the dev certificate (browsers accept a hashed one for at most 14 days).
+time = { version = "0.3", optional = true }
+
+[dev-dependencies]
+url = "2"
+
+[[test]]
+name = "webtransport"
+required-features = ["webtransport"]

@@ -29,6 +29,12 @@ ignore = true
 crate = "webpki-root-certs"
 allow = ["CDLA-Permissive-2.0"]
 
+# Zlib (permissive), via quinn's `bloom` feature, which web-transport-quinn enables (the
+# `webtransport` feature of pubsub-server). Scoped to this crate only.
+[[licenses.exceptions]]
+crate = "foldhash"
+allow = ["Zlib"]
+
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"

@@ -20,6 +20,9 @@ use tracing::{debug, info};
 
 #[cfg(feature = "gns")]
 pub mod gns;
+mod session;
+
+pub use session::{Closed, RecvStream, SendStream, Session, WriteError};
 
 /// QUIC transport settings for real-time game traffic, shared by the broker and the client.
 ///
@@ -441,20 +444,20 @@ impl<C> Outbox<C> {
 /// messages produced in the same instant by different tasks (e.g. one tick fanned out by
 /// several shards) leave in the same packets. Fewer, fuller packets is what makes the send
 /// path cheap: each packet costs a system call.
-pub async fn send_loop<C: ControlFrame>(
-    conn: quinn::Connection,
+pub async fn send_loop<C: ControlFrame, S: Session>(
+    conn: S,
     outbox: &Outbox<C>,
-    mut control: quinn::SendStream,
+    mut control: S::Send,
     linger: std::time::Duration,
     shared_stream: bool,
 ) {
-    let mut streams: HashMap<TopicAlias, quinn::SendStream> = HashMap::new();
+    let mut streams: HashMap<TopicAlias, S::Send> = HashMap::new();
     let mut buf = BytesMut::new();
     let mut overflow = Spill::default();
     loop {
         tokio::select! {
             () = outbox.ready() => {}
-            _ = conn.closed() => return,
+            () = conn.closed() => return,
         }
         if linger.is_zero() {
             tokio::task::yield_now().await;
@@ -488,20 +491,29 @@ pub async fn send_loop<C: ControlFrame>(
 /// on it so each topic remains in order. They lose isolation from each other, nothing else.
 /// The first reliable topic opens that stream (while credit is surely there) and uses it
 /// alone until some topic spills, so the spill costs no extra stream.
-#[derive(Default)]
-struct Spill {
-    stream: Option<quinn::SendStream>,
+struct Spill<T> {
+    stream: Option<T>,
     started: bool,
     topics: HashSet<TopicAlias>,
 }
 
-impl Spill {
-    async fn write(
+impl<T> Default for Spill<T> {
+    fn default() -> Self {
+        Self {
+            stream: None,
+            started: false,
+            topics: HashSet::new(),
+        }
+    }
+}
+
+impl<T: SendStream> Spill<T> {
+    async fn write<S: Session<Send = T>>(
         &mut self,
-        conn: &quinn::Connection,
+        conn: &S,
         mut c: Vec<Bytes>,
         buf: &mut BytesMut,
-    ) -> Result<(), quinn::WriteError> {
+    ) -> Result<(), WriteError> {
         if self.stream.is_none() {
             let Some(s) = try_open_uni(conn) else {
                 debug!(
@@ -510,7 +522,7 @@ impl Spill {
                 );
                 return Ok(());
             };
-            self.stream = Some(s.map_err(quinn::WriteError::ConnectionLost)?);
+            self.stream = Some(s.map_err(|_| WriteError::Lost)?);
             self.started = false;
         }
         if !self.started {
@@ -522,7 +534,7 @@ impl Spill {
             return Ok(());
         };
         if let Err(e) = stream.write_all_chunks(&mut c).await {
-            if matches!(e, quinn::WriteError::ConnectionLost(_)) {
+            if e == WriteError::Lost {
                 return Err(e);
             }
             // The peer stopped it: the next write opens another.
@@ -534,9 +546,7 @@ impl Spill {
 
 /// Opens a unidirectional stream if the peer's stream credit allows it now; `None` instead of
 /// waiting for more.
-fn try_open_uni(
-    conn: &quinn::Connection,
-) -> Option<Result<quinn::SendStream, quinn::ConnectionError>> {
+fn try_open_uni<S: Session>(conn: &S) -> Option<Result<S::Send, Closed>> {
     use std::future::Future;
     let mut open = std::pin::pin!(conn.open_uni());
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
@@ -546,14 +556,14 @@ fn try_open_uni(
     }
 }
 
-async fn flush<C: ControlFrame>(
-    conn: &quinn::Connection,
+async fn flush<C: ControlFrame, S: Session>(
+    conn: &S,
     batch: Batch<C>,
-    control: &mut quinn::SendStream,
-    streams: &mut HashMap<TopicAlias, quinn::SendStream>,
-    overflow: &mut Spill,
+    control: &mut S::Send,
+    streams: &mut HashMap<TopicAlias, S::Send>,
+    overflow: &mut Spill<S::Send>,
     buf: &mut BytesMut,
-) -> Result<(), quinn::WriteError> {
+) -> Result<(), WriteError> {
     if !batch.control.is_empty() {
         for m in &batch.control {
             m.encode_frame(buf);
@@ -576,13 +586,13 @@ async fn flush<C: ControlFrame>(
         if !streams.contains_key(&d.topic) && !overflow.topics.contains(&d.topic) {
             match try_open_uni(conn) {
                 Some(s) if overflow.stream.is_some() => {
-                    streams.insert(d.topic, s.map_err(quinn::WriteError::ConnectionLost)?);
+                    streams.insert(d.topic, s.map_err(|_| WriteError::Lost)?);
                     put_stream_header(buf, d.topic);
                     chunks.insert(d.topic, vec![buf.split().freeze()]);
                     order.push(d.topic);
                 }
                 Some(s) => {
-                    overflow.stream = Some(s.map_err(quinn::WriteError::ConnectionLost)?);
+                    overflow.stream = Some(s.map_err(|_| WriteError::Lost)?);
                     overflow.started = false;
                     overflow.topics.insert(d.topic);
                 }
@@ -614,19 +624,17 @@ async fn flush<C: ControlFrame>(
             continue;
         };
         if let Err(e) = stream.write_all_chunks(&mut c).await {
-            match e {
-                quinn::WriteError::ConnectionLost(_) => return Err(e),
-                // The peer stopped this topic stream: drop it, the next message reopens one.
-                _ => {
-                    streams.remove(&topic);
-                }
+            if e == WriteError::Lost {
+                return Err(e);
             }
+            // The peer stopped this topic stream: drop it, the next message reopens one.
+            streams.remove(&topic);
         }
     }
 
     for topic in batch.finish {
         if let Some(mut s) = streams.remove(&topic) {
-            let _ = s.finish();
+            s.finish();
         }
         overflow.topics.remove(&topic);
     }
@@ -634,13 +642,13 @@ async fn flush<C: ControlFrame>(
 }
 
 /// [`flush`] with every reliable message on one shared stream, kept under the reserved alias.
-async fn flush_shared<C: ControlFrame>(
-    conn: &quinn::Connection,
+async fn flush_shared<C: ControlFrame, S: Session>(
+    conn: &S,
     batch: Batch<C>,
-    control: &mut quinn::SendStream,
-    streams: &mut HashMap<TopicAlias, quinn::SendStream>,
+    control: &mut S::Send,
+    streams: &mut HashMap<TopicAlias, S::Send>,
     buf: &mut BytesMut,
-) -> Result<(), quinn::WriteError> {
+) -> Result<(), WriteError> {
     let reliable = Batch {
         control: batch.control,
         unreliable: batch.unreliable,
@@ -654,10 +662,7 @@ async fn flush_shared<C: ControlFrame>(
     let key = TopicAlias::POSITIONS;
     let mut c = Vec::with_capacity(2 * batch.reliable.len() + 1);
     if let std::collections::hash_map::Entry::Vacant(e) = streams.entry(key) {
-        let s = conn
-            .open_uni()
-            .await
-            .map_err(quinn::WriteError::ConnectionLost)?;
+        let s = conn.open_uni().await.map_err(|_| WriteError::Lost)?;
         put_shared_stream_header(buf);
         c.push(buf.split().freeze());
         e.insert(s);
@@ -670,7 +675,7 @@ async fn flush_shared<C: ControlFrame>(
     if let Some(stream) = streams.get_mut(&key)
         && let Err(e) = stream.write_all_chunks(&mut c).await
     {
-        if matches!(e, quinn::WriteError::ConnectionLost(_)) {
+        if e == WriteError::Lost {
             return Err(e);
         }
         // The peer stopped the stream: the next batch opens a new one.
@@ -679,16 +684,13 @@ async fn flush_shared<C: ControlFrame>(
     Ok(())
 }
 
-fn send_datagrams(conn: &quinn::Connection, data: &[Data]) {
+fn send_datagrams<S: Session>(conn: &S, data: &[Data]) {
     let Some(max) = conn.max_datagram_size() else {
         debug!("peer does not accept datagrams");
         return;
     };
     let mut w = DatagramWriter::new(max);
-    let send = |d: Bytes| {
-        // Only fails if the connection is gone or datagrams are disabled: nothing to recover.
-        let _ = conn.send_datagram(d);
-    };
+    let send = |d: Bytes| conn.send_datagram(d);
     for d in data {
         match w.push(d.topic, d.publisher, &d.payload) {
             Ok(true) => {}

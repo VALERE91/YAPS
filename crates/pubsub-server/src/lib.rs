@@ -19,7 +19,7 @@ mod server;
 mod shard;
 mod tls;
 
-pub use config::{Config, GnsConfig, Isolation, RelevancyConfig, TlsConfig};
+pub use config::{Config, GnsConfig, Isolation, RelevancyConfig, TlsConfig, WebTransportConfig};
 pub use server::Server;
 
 /// Startup errors.
@@ -40,4 +40,7 @@ pub enum Error {
     /// `GameNetworkingSockets` listener.
     #[error("gns: {0}")]
     Gns(String),
+    /// WebTransport listener.
+    #[error("webtransport: {0}")]
+    WebTransport(String),
 }

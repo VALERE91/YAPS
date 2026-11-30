@@ -38,7 +38,7 @@ jobs:
   gns:
     runs-on: ubuntu-latest
     env:
-      FEATURES: pubsub-server/gns,pubsub-client/gns
+      FEATURES: pubsub-server/gns,pubsub-server/webtransport,pubsub-client/gns
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y cmake protobuf-compiler libprotobuf-dev libssl-dev pkg-config libclang-dev

@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use pubsub_net::{SendStream as _, Session};
 use pubsub_proto::{
     ClientId, ClientMessage, DecodeError, ErrorCode, FrameReader, Input, Message, ObjectTypeId,
     Placement, Position, PositionUpdate, Reliability, Request, RequestId, Role, ServerMessage,
@@ -61,8 +62,30 @@ pub(crate) async fn handle(state: Arc<State>, incoming: quinn::Incoming) {
             return;
         }
     };
-    let link = Link::Quic(conn.clone());
-    let peer = match tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(&state, &conn)).await {
+    run(state, conn.clone(), Link::Quic(conn)).await;
+}
+
+/// A browser: completes the HTTP/3 and WebTransport handshakes, then speaks the same protocol
+/// over the session as raw QUIC clients do over their connection.
+#[cfg(feature = "webtransport")]
+pub(crate) async fn handle_webtransport(state: Arc<State>, incoming: quinn::Incoming) {
+    let session = async {
+        let conn = incoming.await.map_err(|e| e.to_string())?;
+        let request = web_transport_quinn::Request::accept(conn)
+            .await
+            .map_err(|e| e.to_string())?;
+        request.ok().await.map_err(|e| e.to_string())
+    };
+    match tokio::time::timeout(HANDSHAKE_TIMEOUT, session).await {
+        Ok(Ok(s)) => run(state, s.clone(), Link::WebTransport(Box::new(s))).await,
+        Ok(Err(e)) => debug!("webtransport handshake failed: {e}"),
+        Err(_) => debug!("webtransport handshake timed out"),
+    }
+}
+
+async fn run<S: Session>(state: Arc<State>, conn: S, link: Link) {
+    let peer = match tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(&state, &conn, &link)).await
+    {
         Ok(Ok(p)) => p,
         Ok(Err(end)) => {
             if let Some((code, reason)) = end.close() {
@@ -95,9 +118,13 @@ pub(crate) async fn cleanup(state: &State, id: ClientId) {
     info!(client = id.0, "disconnected");
 }
 
-type Established = (Arc<Peer>, quinn::RecvStream, FrameReader, ServerSession);
+type Established<S> = (Arc<Peer>, <S as Session>::Recv, FrameReader, ServerSession);
 
-async fn handshake(state: &Arc<State>, conn: &quinn::Connection) -> Result<Established, End> {
+async fn handshake<S: Session>(
+    state: &Arc<State>,
+    conn: &S,
+    link: &Link,
+) -> Result<Established<S>, End> {
     let (mut send, mut recv) = conn.accept_bi().await.map_err(|_| End::Gone)?;
     let mut frames = FrameReader::new(state.limits.max_control_frame_len());
     let mut session = ServerSession::new();
@@ -117,9 +144,9 @@ async fn handshake(state: &Arc<State>, conn: &quinn::Connection) -> Result<Estab
         r => r?,
     };
     if role == Role::DedicatedServer {
-        conn.set_max_concurrent_uni_streams(state.config.server_max_uni_streams.into());
+        link.set_max_uni_streams(state.config.server_max_uni_streams);
     }
-    let peer = register(state, &mut session, role, Link::Quic(conn.clone()));
+    let peer = register(state, &mut session, role, link.clone());
     let p = peer.clone();
     let linger = Duration::from_micros(state.config.send_linger_us);
     let shared = state.config.isolation == crate::config::Isolation::Connection;
@@ -182,21 +209,24 @@ pub(crate) fn register(
 
 /// Reads the next chunk into `buf`. End of stream or a reset means the peer is gone.
 /// quinn hands out received chunks: no read buffer is reserved per connection.
-async fn read(recv: &mut quinn::RecvStream, buf: &mut bytes::BytesMut) -> Result<(), End> {
-    match recv.read_chunk(usize::MAX, true).await {
+async fn read(
+    recv: &mut impl pubsub_net::RecvStream,
+    buf: &mut bytes::BytesMut,
+) -> Result<(), End> {
+    match recv.read_chunk().await {
         Ok(Some(chunk)) => {
-            buf.extend_from_slice(&chunk.bytes);
+            buf.extend_from_slice(&chunk);
             Ok(())
         }
         Ok(None) | Err(_) => Err(End::Gone),
     }
 }
 
-async fn serve(
+async fn serve<S: Session>(
     state: &Arc<State>,
-    conn: &quinn::Connection,
+    conn: &S,
     peer: &Arc<Peer>,
-    mut recv: quinn::RecvStream,
+    mut recv: S::Recv,
     mut frames: FrameReader,
     mut session: ServerSession,
 ) -> End {
@@ -284,7 +314,7 @@ pub(crate) fn datagram(state: &State, peer: &Peer, d: Bytes) -> Result<(), End> 
     Ok(())
 }
 
-async fn topic_stream(state: Arc<State>, peer: Arc<Peer>, mut recv: quinn::RecvStream) {
+async fn topic_stream(state: Arc<State>, peer: Arc<Peer>, mut recv: impl pubsub_net::RecvStream) {
     let mut reader = TopicStreamReader::new(state.limits.max_payload_len, false);
     loop {
         if read(&mut recv, reader.buffer_mut()).await.is_err() {
