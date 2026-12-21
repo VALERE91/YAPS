@@ -53,9 +53,12 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked --features $FEATURES -- -D warnings
       - run: cargo test --workspace --locked --features $FEATURES
 
-  # The browser client (pubsub-web) as WebAssembly; .cargo/config.toml sets the web-sys flag.
+  # The browser client (pubsub-web) as WebAssembly. An env RUSTFLAGS replaces the
+  # .cargo/config.toml rustflags, so the web-sys flag is repeated here.
   wasm:
     runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: -D warnings --cfg=web_sys_unstable_apis
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
