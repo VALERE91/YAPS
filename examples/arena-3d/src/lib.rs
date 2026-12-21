@@ -272,7 +272,7 @@ pub enum TopicKind {
     Spawn(ClientId),
     /// `input/{id}`.
     Input(ClientId),
-    /// `game/feed`.
+    /// `game/feed`, or `game/feed/{session}` when one broker hosts several sessions.
     Feed,
 }
 
@@ -280,7 +280,7 @@ impl TopicKind {
     /// Parses a topic name.
     #[must_use]
     pub fn parse(name: &str) -> Option<Self> {
-        if name == "game/feed" {
+        if name == "game/feed" || name.starts_with("game/feed/") {
             return Some(Self::Feed);
         }
         if let Some(id) = name.strip_prefix("input/") {
@@ -812,6 +812,7 @@ mod tests {
         ] {
             assert_eq!(TopicKind::parse(&k.name()), Some(k));
         }
+        assert_eq!(TopicKind::parse("game/feed/3"), Some(TopicKind::Feed));
         assert_eq!(TopicKind::parse("P42/Other"), None);
         assert_eq!(TopicKind::parse("Q1"), None);
     }

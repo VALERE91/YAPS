@@ -59,6 +59,10 @@ Options: `--endpoints N` (QUIC sockets the bots share), `--gns-poll-us`, `--ifac
 (interface counters, Linux), `--label`. The game server always connects over QUIC: only the
 players' transport is under test.
 
+Several game sessions can share one broker: start K servers with `--sessions K --session s`
+(s = 0..K-1). Server s takes the players whose client id is s modulo K and runs them in
+broker world s, so relevancy never crosses sessions; its kill feed is `game/feed/{s}`.
+
 ### Broker XOR delta
 
 With `xor_delta_keyframe = K` in the broker's config, the broker delta-codes plain

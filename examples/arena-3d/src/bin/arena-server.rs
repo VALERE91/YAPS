@@ -12,20 +12,24 @@
 //! neighbours each player sees; Life stays at 40 % of it), `--tick-hz <hz>` (default 30),
 //! `--stamp` (append the send time to every state, 8 bytes, so bots measure staleness).
 //!
+//! Several sessions on one broker: run K servers with `--sessions K --session s` (s in
+//! 0..K). Server s takes the players whose client id is s modulo K, places them in broker
+//! world s (relevancy never crosses worlds), and publishes its kill feed on
+//! `game/feed/{s}`.
+//!
 //! Usage: `arena-server --token secret [--objects] [--stamp] [--view m] [--tick-hz hz]
-//! [--transport quic|gns] [--broker addr] [--cert cert.der]`
+//! [--sessions K --session s] [--transport quic|gns] [--broker addr] [--cert cert.der]`
 
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use arena_3d::{
     COOLDOWN, DAMAGE, Input, Kill, Life, Obstacle, RANGE, RESPAWN, Rng, Spawn, State, TICK_HZ,
-    TopicKind, Vec2, arena, client_config, forward, placement_r, position, ray, ray_hits,
-    spawn_point, step_dt,
+    TopicKind, Vec2, arena, client_config, forward, position, ray, ray_hits, spawn_point, step_dt,
 };
 use pubsub_client::{
-    ClientEvent, ClientId, ObjectTypeId, Placement, Reliability, Reply, Request, RequestId, Role,
-    SyncClient, TopicAlias, TopicFilter, TopicName,
+    ClientEvent, ClientId, ObjectTypeId, Placement, Position, Reliability, Reply, Request,
+    RequestId, Role, SyncClient, TopicAlias, TopicFilter, TopicName, WorldPlacement,
 };
 
 /// Inputs queued beyond this are dropped (oldest first) to bound input latency.
@@ -78,6 +82,9 @@ struct Server {
     view: f32,
     /// Seconds per tick.
     dt: f32,
+    /// This server's session (and broker world) and the session count on the broker.
+    session: u32,
+    sessions: u32,
 }
 
 /// Publishes values to some of a player's topics: one atomic object update in objects mode
@@ -102,13 +109,17 @@ fn send(net: &SyncClient, objects: bool, topics: &Topics, values: &[(usize, &[u8
 fn main() {
     let net = SyncClient::connect(client_config(Role::DedicatedServer), 2)
         .expect("connecting to the broker (is it running, and is --token in server_tokens?)");
-    net.call(Request::Subscribe {
-        filter: TopicFilter::new("input/#").expect("valid filter"),
-    })
-    .expect("subscribe to inputs");
+    let sessions: u32 = arena_3d::arg_or("--sessions", 1);
+    let session: u32 = arena_3d::arg_or("--session", 0);
+    assert!(session < sessions, "--session must be below --sessions");
+    let feed_name = if sessions > 1 {
+        format!("{}/{session}", TopicKind::Feed.name())
+    } else {
+        TopicKind::Feed.name()
+    };
     let feed = net
         .create_topic(
-            TopicName::new(TopicKind::Feed.name()).expect("valid name"),
+            TopicName::new(feed_name).expect("valid name"),
             Reliability::Reliable,
             Placement::None,
         )
@@ -133,6 +144,8 @@ fn main() {
         view,
         #[allow(clippy::cast_possible_truncation)]
         dt: (1.0 / tick_hz) as f32,
+        session,
+        sessions,
     };
     println!(
         "arena server up, {} obstacles, view {view} m, {tick_hz} Hz{}",
@@ -172,13 +185,29 @@ fn main() {
 }
 
 impl Server {
+    /// Broker position of an arena point, in this session's world.
+    fn position(&self, p: Vec2) -> Position {
+        Position {
+            world: self.session,
+            ..position(p)
+        }
+    }
+
+    /// The root topic's placement.
+    fn placement(&self, p: Vec2) -> WorldPlacement {
+        WorldPlacement {
+            position: self.position(p),
+            radius: self.view,
+        }
+    }
+
     /// Returns false once the broker connection is gone.
     fn handle(&mut self, e: ClientEvent) -> bool {
         match e {
             ClientEvent::ClientConnected {
                 client,
                 role: Role::Player,
-            } => self.join(client),
+            } if client.0 % self.sessions == self.session => self.join(client),
             ClientEvent::ClientDisconnected { client } => self.leave(client),
             ClientEvent::Reply { request, result } => {
                 let Some((client, slot)) = self.pending.remove(&request) else {
@@ -216,7 +245,7 @@ impl Server {
             (
                 TopicKind::Root(client),
                 Reliability::Reliable,
-                Placement::World(placement_r(pos, self.view)),
+                Placement::World(self.placement(pos)),
             ),
             (
                 TopicKind::State(client),
@@ -244,7 +273,7 @@ impl Server {
             let request = Request::CreateObject {
                 object_type,
                 name: TopicName::new(TopicKind::Root(client).name()).expect("valid name"),
-                position: position(pos),
+                position: self.position(pos),
             };
             if let Ok(id) = self.net.send_request(request) {
                 self.pending.insert(id, (client, OBJECT));
@@ -263,7 +292,7 @@ impl Server {
                 self.pending.insert(id, (client, slot));
             }
         }
-        let _ = self.net.set_client_position(client, position(pos));
+        let _ = self.net.set_client_position(client, self.position(pos));
         self.players.insert(
             client,
             Player {
@@ -302,6 +331,11 @@ impl Server {
             }
             INPUT => {
                 self.inputs.insert(topic, client);
+                // Only this session's inputs: `input/#` would bring every session's to each server.
+                let _ = self.net.send_request(Request::Subscribe {
+                    filter: TopicFilter::new(TopicKind::Input(client).name())
+                        .expect("valid filter"),
+                });
                 let _ = self
                     .net
                     .send_request(Request::SubscribeClient { client, topic });
@@ -407,12 +441,10 @@ impl Server {
                 arena_3d::stamp(&mut state);
             }
             send(&self.net, objects, &p.topics, &[(STATE, &state)]);
-            let _ = self
-                .net
-                .set_topic_placement(root, placement_r(p.pos, self.view));
+            let _ = self.net.set_topic_placement(root, self.placement(p.pos));
         }
         for (&id, p) in &self.players {
-            let _ = self.net.set_client_position(id, position(p.pos));
+            let _ = self.net.set_client_position(id, self.position(p.pos));
         }
     }
 
