@@ -32,6 +32,9 @@ struct Args {
     /// Override the PEM private key.
     #[arg(long)]
     key: Option<PathBuf>,
+    /// Also accept browsers over WebTransport on this address (`webtransport` feature).
+    #[arg(long)]
+    webtransport: Option<SocketAddr>,
 }
 
 fn load(args: Args) -> Result<Config, String> {
@@ -55,6 +58,9 @@ fn load(args: Args) -> Result<Config, String> {
     }
     if args.key.is_some() {
         config.tls.key = args.key;
+    }
+    if let Some(listen) = args.webtransport {
+        config.webtransport = Some(pubsub_server::WebTransportConfig { listen });
     }
     Ok(config)
 }

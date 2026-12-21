@@ -64,6 +64,8 @@ pub struct Config {
     pub resource_log_ms: u64,
     /// Also accept clients over Valve `GameNetworkingSockets` (needs the `gns` cargo feature).
     pub gns: Option<GnsConfig>,
+    /// Also accept browsers over WebTransport (needs the `webtransport` cargo feature).
+    pub webtransport: Option<WebTransportConfig>,
     /// What a loss on one reliable stream may stall, toward every client (an experiment
     /// factor). `topic`: one QUIC stream per topic (objects: per object) and
     /// `gns.topic_lanes` GNS lanes. `connection`: one shared QUIC stream and one GNS lane.
@@ -111,6 +113,15 @@ fn default_topic_lanes() -> u16 {
     8
 }
 
+/// WebTransport listener (browsers): HTTP/3 sessions carrying the same protocol as raw QUIC.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebTransportConfig {
+    /// UDP address to listen on, a different port from raw QUIC's: the two endpoints need
+    /// different stream limits (HTTP/3 adds a request stream and control streams).
+    pub listen: SocketAddr,
+}
+
 /// TLS certificate source.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -119,7 +130,9 @@ pub struct TlsConfig {
     pub cert: Option<PathBuf>,
     /// PEM private key.
     pub key: Option<PathBuf>,
-    /// Generate a self-signed certificate for `localhost` instead (development only).
+    /// Generate a self-signed certificate for `localhost` instead (development only). With
+    /// WebTransport it is valid for 13 days, the most browsers accept for a certificate
+    /// pinned by hash (`serverCertificateHashes`).
     pub dev: bool,
     /// Where to write the dev certificate (DER) so clients can pin it.
     pub dev_cert_out: Option<PathBuf>,
@@ -162,6 +175,7 @@ impl Default for Config {
             resource_log: None,
             resource_log_ms: 1000,
             gns: None,
+            webtransport: None,
             isolation: Isolation::Topic,
             xor_delta_keyframe: None,
         }

@@ -125,6 +125,9 @@ pub struct Server {
     /// kernel: on macOS, 16 threads cost 10x the CPU of 2 for the same traffic, and latency
     /// rose from ~7 ms to ~70 ms.
     io: Option<tokio::runtime::Runtime>,
+    /// Browsers (WebTransport over HTTP/3), on their own port.
+    #[cfg(feature = "webtransport")]
+    webtransport: Option<quinn::Endpoint>,
     #[cfg(feature = "gns")]
     gns: Option<crate::gns::Listener>,
 }
@@ -146,7 +149,8 @@ impl Server {
     /// If the certificate cannot be loaded, the relevancy config is invalid, or the socket
     /// cannot be bound.
     pub fn bind(config: Config) -> Result<Self, Error> {
-        let (server_config, certificate) = crate::tls::server_config(&config)?;
+        let configs = crate::tls::server_config(&config)?;
+        let certificate = configs.leaf;
         let engine = Relevancy::new(pubsub_relevancy::Config {
             cell_size: config.relevancy.cell_size,
             hysteresis: config.relevancy.hysteresis,
@@ -162,11 +166,30 @@ impl Server {
             pubsub_net::server_endpoints(
                 config.listen,
                 config.socket_buffer_bytes,
-                server_config,
+                configs.quic,
                 config.socket_count(),
             )?
             .into()
         };
+        #[cfg(feature = "webtransport")]
+        let webtransport = match (&config.webtransport, configs.webtransport) {
+            (Some(wt), Some(server)) => {
+                let _io = io.enter();
+                Some(pubsub_net::endpoint(
+                    wt.listen,
+                    config.socket_buffer_bytes,
+                    Some(server),
+                )?)
+            }
+            _ => None,
+        };
+        #[cfg(not(feature = "webtransport"))]
+        if config.webtransport.is_some() {
+            io.shutdown_background();
+            return Err(Error::WebTransport(
+                "built without the webtransport feature".into(),
+            ));
+        }
         let (rel_tx, rel_rx) = mpsc::unbounded_channel();
         let (pos_tx, pos_rx) = mpsc::channel(POSITION_INBOX);
         let tick = config.tick();
@@ -223,6 +246,8 @@ impl Server {
             state,
             certificate,
             io: Some(io),
+            #[cfg(feature = "webtransport")]
+            webtransport,
             #[cfg(feature = "gns")]
             gns,
         })
@@ -242,6 +267,22 @@ impl Server {
         &self.certificate
     }
 
+    /// The WebTransport listen address, if configured.
+    #[cfg(feature = "webtransport")]
+    #[must_use]
+    pub fn webtransport_local_addr(&self) -> Option<SocketAddr> {
+        self.webtransport.as_ref()?.local_addr().ok()
+    }
+
+    /// SHA-256 of the certificate: what a browser passes in `serverCertificateHashes` to
+    /// accept a self-signed one (valid 14 days at most, as dev certificates with WebTransport
+    /// are).
+    #[cfg(feature = "webtransport")]
+    #[must_use]
+    pub fn certificate_sha256(&self) -> [u8; 32] {
+        crate::tls::sha256(&self.certificate)
+    }
+
     /// The `GameNetworkingSockets` listen address, if configured.
     #[cfg(feature = "gns")]
     #[must_use]
@@ -253,6 +294,10 @@ impl Server {
     pub fn close(&self, code: quinn::VarInt, reason: &[u8]) {
         for endpoint in self.endpoints.iter() {
             endpoint.close(code, reason);
+        }
+        #[cfg(feature = "webtransport")]
+        if let Some(e) = &self.webtransport {
+            e.close(code, reason);
         }
         #[cfg(feature = "gns")]
         if let Some(gns) = &self.gns {
@@ -266,6 +311,10 @@ impl Server {
         for endpoint in self.endpoints.iter() {
             endpoint.wait_idle().await;
         }
+        #[cfg(feature = "webtransport")]
+        if let Some(e) = &self.webtransport {
+            e.wait_idle().await;
+        }
     }
 
     /// Accepts connections until [`Server::close`]. Keep the `Server` alive until
@@ -275,6 +324,24 @@ impl Server {
         let mut loops = tokio::task::JoinSet::new();
         for i in 0..self.endpoints.len() {
             loops.spawn(accept(self.endpoints.clone(), i, self.state.clone()));
+        }
+        #[cfg(feature = "webtransport")]
+        if let Some(wt) = self.webtransport.clone() {
+            // Browsers pin a self-signed certificate by this hash (serverCertificateHashes).
+            let sha256 = self
+                .certificate_sha256()
+                .iter()
+                .fold(String::new(), |mut s, b| {
+                    use std::fmt::Write as _;
+                    let _ = write!(s, "{b:02x}");
+                    s
+                });
+            info!(addr = ?wt.local_addr().ok(), %sha256, "listening for WebTransport");
+            loops.spawn(accept_webtransport(
+                wt,
+                self.endpoints.clone(),
+                self.state.clone(),
+            ));
         }
         while loops.join_next().await.is_some() {}
     }
@@ -292,6 +359,24 @@ async fn accept(endpoints: Arc<[quinn::Endpoint]>, index: usize, state: Arc<Stat
         }
         let span = info_span!("conn", remote = %incoming.remote_address());
         tokio::spawn(connection::handle(state.clone(), incoming).instrument(span));
+    }
+}
+
+/// Browsers: same connection cap, counted over every endpoint.
+#[cfg(feature = "webtransport")]
+async fn accept_webtransport(wt: quinn::Endpoint, quic: Arc<[quinn::Endpoint]>, state: Arc<State>) {
+    while let Some(incoming) = wt.accept().await {
+        let open: usize = wt.open_connections()
+            + quic
+                .iter()
+                .map(quinn::Endpoint::open_connections)
+                .sum::<usize>();
+        if open >= state.config.max_connections {
+            incoming.refuse();
+            continue;
+        }
+        let span = info_span!("wt", remote = %incoming.remote_address());
+        tokio::spawn(connection::handle_webtransport(state.clone(), incoming).instrument(span));
     }
 }
 

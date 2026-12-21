@@ -38,7 +38,7 @@ jobs:
   gns:
     runs-on: ubuntu-latest
     env:
-      FEATURES: pubsub-server/gns,pubsub-client/gns
+      FEATURES: pubsub-server/gns,pubsub-server/webtransport,pubsub-client/gns
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y cmake protobuf-compiler libprotobuf-dev libssl-dev pkg-config libclang-dev
@@ -52,6 +52,22 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets --locked --features $FEATURES -- -D warnings
       - run: cargo test --workspace --locked --features $FEATURES
+
+  # The browser client (pubsub-web) as WebAssembly. An env RUSTFLAGS replaces the
+  # .cargo/config.toml rustflags, so the web-sys flag is repeated here.
+  wasm:
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: -D warnings --cfg=web_sys_unstable_apis
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99"
+          components: clippy
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy -p pubsub-web --target wasm32-unknown-unknown --locked -- -D warnings
 
   deny:
     runs-on: ubuntu-latest

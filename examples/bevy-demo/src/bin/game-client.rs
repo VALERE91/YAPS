@@ -3,7 +3,7 @@
 //! Relevancy is the only reason anything appears here: a green ring marks a topic just
 //! discovered, a red ring one just lost. Move with WASD / arrows, or pass `--bot` to wander.
 //!
-//! Usage: `game-client [--bot] [--broker 127.0.0.1:4433] [--cert cert.der]`
+//! Usage: `game-client [--bot] [--broker 127.0.0.1:4433] [--cert cert.der] [--screenshot out.png]`
 
 use std::collections::HashMap;
 
@@ -103,7 +103,14 @@ fn main() {
             events: Vec::new(),
         })
         .add_systems(Startup, setup)
-        .add_systems(Update, (network, (smooth, follow, draw, hud).chain()))
+        .add_systems(
+            Update,
+            (
+                network,
+                (smooth, follow, draw, hud).chain(),
+                bevy_demo::screenshot,
+            ),
+        )
         .add_systems(FixedUpdate, send_input)
         .run();
 }

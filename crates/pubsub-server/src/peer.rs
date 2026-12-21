@@ -8,6 +8,9 @@ use pubsub_proto::{ClientId, ErrorCode, Reliability, Role, ServerMessage, TopicA
 #[derive(Debug, Clone)]
 pub(crate) enum Link {
     Quic(quinn::Connection),
+    /// A browser: a WebTransport session owning its QUIC connection.
+    #[cfg(feature = "webtransport")]
+    WebTransport(Box<web_transport_quinn::Session>),
     #[cfg(feature = "gns")]
     Gns(crate::gns::GnsLink),
 }
@@ -16,6 +19,8 @@ impl Link {
     fn is_closed(&self) -> bool {
         match self {
             Self::Quic(c) => c.close_reason().is_some(),
+            #[cfg(feature = "webtransport")]
+            Self::WebTransport(s) => s.close_reason().is_some(),
             #[cfg(feature = "gns")]
             Self::Gns(c) => c.is_closed(),
         }
@@ -24,8 +29,19 @@ impl Link {
     pub(crate) fn close(&self, code: ErrorCode, reason: &str) {
         match self {
             Self::Quic(c) => c.close(code.0.into(), reason.as_bytes()),
+            #[cfg(feature = "webtransport")]
+            Self::WebTransport(s) => s.close(code.0, reason.as_bytes()),
             #[cfg(feature = "gns")]
             Self::Gns(c) => c.close(code, reason, false),
+        }
+    }
+
+    /// Raises the peer's topic stream limit (dedicated servers publish on many). Browsers
+    /// arrive over WebTransport as players and keep the endpoint's limit.
+    pub(crate) fn set_max_uni_streams(&self, n: u32) {
+        #[allow(irrefutable_let_patterns)] // without the gns and webtransport features
+        if let Self::Quic(c) = self {
+            c.set_max_concurrent_uni_streams(n.into());
         }
     }
 }
