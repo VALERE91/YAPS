@@ -1,0 +1,30 @@
+[package]
+name = "bevy-demo"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Top-down 2D demo of pubsub relevancy: a game server, players and wandering AIs."
+
+# Own workspace: Bevy's dependency tree stays out of the core crates' CI, lockfile and deny.
+[workspace]
+
+[dependencies]
+pubsub-client = { path = "../../crates/pubsub-client" }
+bevy = { version = "0.20", default-features = false, features = ["2d", "ui"] }
+
+# Bevy is unusably slow unoptimized; keep our code fast to rebuild.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# Bevy systems take Res<T> by value by design.
+needless_pass_by_value = "allow"

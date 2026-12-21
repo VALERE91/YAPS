@@ -1,0 +1,46 @@
+[package]
+name = "arena-3d"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Third-person 3D arena shooter replicated through the pubsub broker (Bevy, Kenney assets)."
+
+# Own workspace: Bevy's dependency tree stays out of the core crates' CI, lockfile and deny.
+[workspace]
+
+[features]
+# Valve GameNetworkingSockets as an alternative transport (--transport gns).
+gns = ["pubsub-client/gns"]
+
+[dependencies]
+pubsub-client = { path = "../../crates/pubsub-client" }
+pubsub-resources = { path = "../../crates/pubsub-resources" }
+bevy = { version = "0.20", default-features = false, features = ["3d", "ui"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+serde_json = "1"
+# State staleness percentiles in arena-bots (states stamped by arena-server --stamp).
+hdrhistogram = { version = "7.5", default-features = false }
+
+# Bevy is unusably slow unoptimized; keep our code fast to rebuild.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.dev.package.game-networking-sockets-sys]
+debug = false
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# Bevy systems take Res<T> by value by design.
+needless_pass_by_value = "allow"
+
+# Same patched GameNetworkingSockets as the main workspace (lane header fix, lanes >= 8).
+[patch.crates-io]
+game-networking-sockets-sys = { git = "https://github.com/VALERE91/gns-rs", rev = "b147ce41a4ecffdc41c74a728e7c52233a60cf6c" }

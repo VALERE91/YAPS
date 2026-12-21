@@ -1,0 +1,30 @@
+[package]
+name = "pubsub-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Connect over Valve GameNetworkingSockets too (C++ build: cmake, protobuf, OpenSSL).
+gns = ["pubsub-net/gns", "pubsub-server/gns"]
+
+[dependencies]
+pubsub-proto.workspace = true
+pubsub-net.workspace = true
+bytes.workspace = true
+quinn.workspace = true
+rustls.workspace = true
+rustls-platform-verifier.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+pubsub-server.workspace = true
+tracing-subscriber.workspace = true
+rustls.workspace = true

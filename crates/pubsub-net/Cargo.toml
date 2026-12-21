@@ -1,0 +1,50 @@
+[package]
+name = "pubsub-net"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# The workspace lints, except `unsafe_code` is deny (not forbid) so the one setsockopt
+# attaching the reuseport BPF program can opt out locally.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+
+[dependencies]
+pubsub-proto.workspace = true
+bytes.workspace = true
+quinn.workspace = true
+socket2 = { workspace = true, features = ["all"] }
+tokio.workspace = true
+tracing.workspace = true
+# Valve GameNetworkingSockets transport (builds GNS from C++: needs cmake, protobuf, OpenSSL).
+game-networking-sockets = { version = "0.3", optional = true }
+# Linux GSO/GRO and Windows USO/URO are on by default in quinn-udp; used directly only to report
+# what the host granted.
+quinn-udp = { version = "0.5", default-features = false }
+
+# SO_REUSEPORT and its BPF steering program (socket sharding).
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+# Batched sendmsg_x/recvmsg_x (software GSO) on Apple platforms: one syscall per datagram is
+# the broker's ceiling on macOS otherwise. Private Apple API: fine for servers and dev tools.
+[target.'cfg(target_vendor = "apple")'.dependencies]
+quinn-udp = { version = "0.5", default-features = false, features = ["fast-apple-datapath"] }
+
+[features]
+gns = ["dep:game-networking-sockets"]
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "outbox"
+harness = false

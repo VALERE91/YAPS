@@ -1,0 +1,32 @@
+[package]
+name = "pubsub-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Serve clients over Valve GameNetworkingSockets too (C++ build: cmake, protobuf, OpenSSL).
+gns = ["pubsub-net/gns"]
+
+[dependencies]
+pubsub-proto.workspace = true
+pubsub-relevancy.workspace = true
+pubsub-net.workspace = true
+pubsub-resources.workspace = true
+serde_json.workspace = true
+bytes.workspace = true
+thiserror.workspace = true
+quinn.workspace = true
+rustls.workspace = true
+rcgen.workspace = true
+tokio.workspace = true
+clap.workspace = true
+serde.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
