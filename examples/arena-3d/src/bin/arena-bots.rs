@@ -10,7 +10,8 @@
 //!
 //! Usage: `arena-bots [--bots 100] [--duration 60] [--warmup 5] [--out bots.json]
 //!   [--label x] [--endpoints 8] [--transport quic|gns] [--broker addr] [--cert cert.der]
-//!   [--tick-hz 30] [--fire 0.08]` (input rate; chance per tick to fire while engaged)
+//!   [--tick-hz 30] [--fire 0.08] [--state-bytes 0]` (input rate; chance per tick to fire
+//!   while engaged; the server's `--state-bytes`, to find the stamp after the extra state)
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -197,6 +198,8 @@ struct Bot {
     wander_until: Instant,
     /// Chance per tick to fire while engaged.
     fire: f32,
+    /// Bytes of extra state after each state (`--state-bytes`, as given to the server).
+    extra: usize,
 }
 
 impl Bot {
@@ -264,6 +267,7 @@ async fn play(
         wander: Vec2::ZERO,
         wander_until: Instant::now(),
         fire: arg_or("--fire", FIRE),
+        extra: arg_or("--state-bytes", 0),
     };
     let mut stats = Stats::default();
     let mut stale = staleness_histogram();
@@ -338,7 +342,9 @@ fn on_event(
             match bot.topics.get(&m.topic) {
                 Some(TopicKind::State(id)) => {
                     s.states += 1;
-                    if let (Some(h), Some(sent)) = (stale, arena_3d::stamp_of(&m.payload)) {
+                    if let (Some(h), Some(sent)) =
+                        (stale, arena_3d::stamp_of(&m.payload, bot.extra))
+                    {
                         let _ = h.record(arena_3d::unix_us().saturating_sub(sent).max(1));
                     }
                     if let Some(st) = State::decode(&m.payload) {

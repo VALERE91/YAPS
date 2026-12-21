@@ -10,7 +10,15 @@
 //!
 //! Load-test options: `--view <m>` (player relevancy radius, default 30: how many
 //! neighbours each player sees; Life stays at 40 % of it), `--tick-hz <hz>` (default 30),
-//! `--stamp` (append the send time to every state, 8 bytes, so bots measure staleness).
+//! `--stamp` (append the send time to every state, 8 bytes, so bots measure staleness),
+//! `--npcs M` (M server-driven NPCs per session, [`arena_3d::Brain`]; each has a player's
+//! topics, ids from [`arena_3d::npc_id`]), `--state-bytes B` (B bytes of
+//! [`arena_3d::Extra`] after every state, a multiple of 8 up to 128).
+//!
+//! Every `--report-s` seconds (default 10) it prints one JSON line, as
+//! `arena-snapshot-server` does: players, NPCs, and
+//! the mean time per tick spent simulating and replicating (publishing states and
+//! placements to the broker).
 //!
 //! Several sessions on one broker: run K servers with `--sessions K --session s` (s in
 //! 0..K). Server s takes the players whose client id is s modulo K, places them in broker
@@ -18,14 +26,16 @@
 //! `game/feed/{s}`.
 //!
 //! Usage: `arena-server --token secret [--objects] [--stamp] [--view m] [--tick-hz hz]
-//! [--sessions K --session s] [--transport quic|gns] [--broker addr] [--cert cert.der]`
+//! [--npcs M] [--state-bytes B] [--report-s 10] [--sessions K --session s] [--transport quic|gns]
+//! [--broker addr] [--cert cert.der]`
 
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use arena_3d::{
-    COOLDOWN, DAMAGE, Input, Kill, Life, Obstacle, RANGE, RESPAWN, Rng, Spawn, State, TICK_HZ,
-    TopicKind, Vec2, arena, client_config, forward, position, ray, ray_hits, spawn_point, step_dt,
+    Brain, COOLDOWN, DAMAGE, Extra, Input, Kill, Life, Obstacle, RANGE, RESPAWN, Rng, State,
+    TICK_HZ, TopicKind, Vec2, arena, client_config, forward, is_npc, npc_id, position, ray,
+    ray_hits, spawn_of, spawn_point, step_dt,
 };
 use pubsub_client::{
     ClientEvent, ClientId, ObjectTypeId, Placement, Position, Reliability, Reply, Request,
@@ -61,6 +71,27 @@ struct Player {
     cooldown: f32,
     /// Seconds until respawn, while dead.
     dead_for: Option<f32>,
+    /// NPCs: the AI that makes their inputs.
+    brain: Option<Brain>,
+    extra: Extra,
+}
+
+impl Player {
+    /// Every topic exists (an NPC has no input topic).
+    fn complete(&self) -> bool {
+        self.topics
+            .iter()
+            .enumerate()
+            .all(|(slot, t)| t.is_some() || (slot == INPUT && self.brain.is_some()))
+    }
+}
+
+/// Counters over the current report period.
+#[derive(Default)]
+struct Period {
+    ticks: u32,
+    sim: Duration,
+    replication: Duration,
 }
 
 struct Server {
@@ -85,6 +116,9 @@ struct Server {
     /// This server's session (and broker world) and the session count on the broker.
     session: u32,
     sessions: u32,
+    /// `--state-bytes`.
+    state_bytes: usize,
+    period: Period,
 }
 
 /// Publishes values to some of a player's topics: one atomic object update in objects mode
@@ -146,7 +180,12 @@ fn main() {
         dt: (1.0 / tick_hz) as f32,
         session,
         sessions,
+        state_bytes: arena_3d::arg_or("--state-bytes", 0),
+        period: Period::default(),
     };
+    for i in 0..arena_3d::arg_or("--npcs", 0) {
+        s.join(npc_id(session, i));
+    }
     println!(
         "arena server up, {} obstacles, view {view} m, {tick_hz} Hz{}",
         s.map.len(),
@@ -160,6 +199,7 @@ fn main() {
     let mut deadline = Instant::now();
     let mut events = Vec::new();
     let mut report = Instant::now();
+    let every = Duration::from_secs_f64(arena_3d::arg_or("--report-s", 10.0));
     loop {
         events.clear();
         s.net.poll_events(&mut events);
@@ -169,11 +209,16 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        let t0 = Instant::now();
         s.simulate();
-        if report.elapsed() >= Duration::from_secs(10) {
+        let t1 = Instant::now();
+        s.replicate();
+        s.period.sim += t1 - t0;
+        s.period.replication += t1.elapsed();
+        s.period.ticks += 1;
+        if report.elapsed() >= every {
             report = Instant::now();
-            let ready = s.players.values().filter(|p| p.ready).count();
-            println!("tick {}: {ready} players", s.tick);
+            s.report();
         }
         deadline += period;
         match deadline.checked_duration_since(Instant::now()) {
@@ -292,7 +337,9 @@ impl Server {
                 self.pending.insert(id, (client, slot));
             }
         }
-        let _ = self.net.set_client_position(client, self.position(pos));
+        if !is_npc(client) {
+            let _ = self.net.set_client_position(client, self.position(pos));
+        }
         self.players.insert(
             client,
             Player {
@@ -309,6 +356,8 @@ impl Server {
                 },
                 cooldown: 0.0,
                 dead_for: None,
+                brain: is_npc(client).then(|| Brain::new(client)),
+                extra: Extra::new(self.state_bytes, client),
             },
         );
     }
@@ -346,7 +395,7 @@ impl Server {
             }
             _ => {}
         }
-        p.ready = p.topics.iter().all(Option::is_some);
+        p.ready = p.complete();
     }
 
     /// Objects mode: the player's object exists. Spawn and health go out as one update.
@@ -372,7 +421,7 @@ impl Server {
             (LIFE, &p.life.encode()[..]),
         ];
         send(&self.net, true, &p.topics, &values);
-        p.ready = p.topics.iter().all(Option::is_some);
+        p.ready = p.complete();
     }
 
     fn leave(&mut self, client: ClientId) {
@@ -396,12 +445,19 @@ impl Server {
         self.tick += 1;
         let dt = self.dt;
         let mut shots = Vec::new();
+        // What NPCs aim at: living players (not other NPCs).
+        let targets: Vec<Vec2> = (self.players.values())
+            .filter(|p| p.ready && p.brain.is_none() && p.dead_for.is_none())
+            .map(|p| p.pos)
+            .collect();
         for (&id, p) in &mut self.players {
             if !p.ready {
                 continue;
             }
             // One input per tick; on a gap the last one repeats (and is not re-acked).
-            if let Some(i) = p.inputs.pop_front() {
+            if let Some(b) = &mut p.brain {
+                p.last = b.think(&self.map, p.pos, p.yaw, &targets);
+            } else if let Some(i) = p.inputs.pop_front() {
                 p.last = i;
             }
             p.cooldown = (p.cooldown - dt).max(0.0);
@@ -419,10 +475,17 @@ impl Server {
                 shots.push((id, p.pos, forward(p.yaw)));
             }
         }
+        for (&id, p) in &mut self.players {
+            p.extra.step(id, self.tick, p.moving);
+        }
         for (shooter, from, dir) in shots {
             self.shoot(shooter, from, dir);
         }
         self.respawn();
+    }
+
+    /// Publishes every state and moves every root topic and client position in the broker.
+    fn replicate(&mut self) {
         let objects = self.object_type.is_some();
         for p in self.players.values().filter(|p| p.ready) {
             let Some(root) = p.topics[ROOT] else {
@@ -437,15 +500,34 @@ impl Server {
                 dead: p.dead_for.is_some(),
             };
             let mut state = s.encode();
+            p.extra.put(&mut state);
             if self.stamp {
                 arena_3d::stamp(&mut state);
             }
             send(&self.net, objects, &p.topics, &[(STATE, &state)]);
             let _ = self.net.set_topic_placement(root, self.placement(p.pos));
         }
-        for (&id, p) in &self.players {
+        for (&id, p) in self.players.iter().filter(|(id, _)| !is_npc(**id)) {
             let _ = self.net.set_client_position(id, self.position(p.pos));
         }
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn report(&mut self) {
+        let p = std::mem::take(&mut self.period);
+        let per_tick = |d: Duration| d.as_secs_f64() * 1e6 / f64::from(p.ticks.max(1));
+        let ready = self.players.values().filter(|p| p.ready);
+        let npcs = ready.clone().filter(|p| p.brain.is_some()).count();
+        let line = serde_json::json!({
+            "unix_ms": arena_3d::unix_us() / 1000,
+            "tick": self.tick,
+            "players": ready.count() - npcs,
+            "npcs": npcs,
+            "ticks": p.ticks,
+            "sim_us_per_tick": per_tick(p.sim),
+            "replication_us_per_tick": per_tick(p.replication),
+        });
+        println!("{line}");
     }
 
     /// Hitscan from the shooter's server-side position.
@@ -505,13 +587,5 @@ impl Server {
                 send(&self.net, objects, &p.topics, &[(LIFE, &p.life.encode())]);
             }
         }
-    }
-}
-
-fn spawn_of(client: ClientId) -> Spawn {
-    Spawn {
-        #[allow(clippy::cast_possible_truncation)]
-        hue: (client.0 * 67 % 360) as u16,
-        name: format!("P{}", client.0),
     }
 }

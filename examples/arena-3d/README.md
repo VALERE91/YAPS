@@ -63,6 +63,14 @@ Several game sessions can share one broker: start K servers with `--sessions K -
 (s = 0..K-1). Server s takes the players whose client id is s modulo K and runs them in
 broker world s, so relevancy never crosses sessions; its kill feed is `game/feed/{s}`.
 
+A heavier, AA-like load: `arena-server --npcs M` adds M server-driven NPCs per session
+(`arena_3d::Brain`: wander, fight the nearest visible player), each with a player's topics
+and an id from `arena_3d::npc_id`; `--state-bytes B` appends B bytes of `arena_3d::Extra`
+(animation that changes every tick while moving, equipment-like chunks that change every
+couple of seconds) to every state. Give the bots the same `--state-bytes`, so they find the
+stamp. The server prints, every `--report-s` seconds, a JSON line with its mean simulation
+and replication (publishing) time per tick.
+
 ### Broker XOR delta
 
 With `xor_delta_keyframe = K` in the broker's config, the broker delta-codes plain
