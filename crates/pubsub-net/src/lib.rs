@@ -18,6 +18,8 @@ use socket2::{Domain, Protocol, Socket, Type};
 use tokio::sync::Notify;
 use tracing::{debug, info};
 
+#[cfg(target_os = "linux")]
+mod batch_socket;
 #[cfg(feature = "gns")]
 pub mod gns;
 mod session;
@@ -86,16 +88,20 @@ fn socket(addr: SocketAddr, buffer_bytes: usize, reuse_port: bool) -> std::io::R
 
 /// A quinn endpoint on a [`udp_socket`], as a server (`Some` config) or client-only (`None`).
 ///
+/// `batch_send`: queue outgoing packets and send up to 64 per system call, to any mix of peers
+/// (`sendmmsg`). Linux only; elsewhere it has no effect.
+///
 /// # Errors
 /// If the socket cannot be bound. Must be called inside a tokio runtime.
 pub fn endpoint(
     addr: SocketAddr,
     buffer_bytes: usize,
     server: Option<quinn::ServerConfig>,
+    batch_send: bool,
 ) -> std::io::Result<quinn::Endpoint> {
     let socket = udp_socket(addr, buffer_bytes)?;
     log_offload(&socket, server.is_some());
-    new_endpoint(quinn::EndpointConfig::default(), server, socket)
+    new_endpoint(quinn::EndpointConfig::default(), server, socket, batch_send)
 }
 
 /// `count` server endpoints sharing one UDP port, so socket I/O runs on several threads (one
@@ -106,6 +112,8 @@ pub fn endpoint(
 /// first byte of the connection IDs it issues, and a classic BPF program steers packets by
 /// that byte.
 ///
+/// `batch_send`: see [`endpoint`]. Each socket has its own queue.
+///
 /// # Errors
 /// If a socket cannot be bound or the BPF program attached. Must be called inside a tokio
 /// runtime.
@@ -114,6 +122,7 @@ pub fn server_endpoints(
     buffer_bytes: usize,
     server: quinn::ServerConfig,
     count: usize,
+    batch_send: bool,
 ) -> std::io::Result<Vec<quinn::Endpoint>> {
     #[cfg(target_os = "linux")]
     let count = count.clamp(1, usize::from(u8::MAX));
@@ -125,7 +134,12 @@ pub fn server_endpoints(
         1
     };
     if count == 1 {
-        return Ok(vec![endpoint(addr, buffer_bytes, Some(server))?]);
+        return Ok(vec![endpoint(
+            addr,
+            buffer_bytes,
+            Some(server),
+            batch_send,
+        )?]);
     }
     #[cfg(target_os = "linux")]
     {
@@ -147,7 +161,7 @@ pub fn server_endpoints(
                 }
                 let mut config = quinn::EndpointConfig::default();
                 config.cid_generator(move || Box::new(reuseport::IndexedCid::new(index)));
-                new_endpoint(config, Some(server.clone()), s)
+                new_endpoint(config, Some(server.clone()), s, batch_send)
             })
             .collect()
     }
@@ -159,7 +173,22 @@ fn new_endpoint(
     config: quinn::EndpointConfig,
     server: Option<quinn::ServerConfig>,
     socket: std::net::UdpSocket,
+    batch_send: bool,
 ) -> std::io::Result<quinn::Endpoint> {
+    #[cfg(target_os = "linux")]
+    if batch_send {
+        info!("batched UDP sends (sendmmsg)");
+        return quinn::Endpoint::new_with_abstract_socket(
+            config,
+            server,
+            Arc::new(batch_socket::BatchSocket::new(socket)?),
+            Arc::new(quinn::TokioRuntime),
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    if batch_send {
+        tracing::warn!("batched UDP sends need Linux; sending as usual");
+    }
     quinn::Endpoint::new(config, server, socket, Arc::new(quinn::TokioRuntime))
 }
 

@@ -26,6 +26,8 @@ fn broker_with(tweak: impl FnOnce(&mut Config)) -> (SocketAddr, CertificateDer<'
         ..Config::default()
     };
     config.tls.dev = true;
+    // CI runs these tests both ways.
+    config.batch_send = std::env::var_os("YAPS_BATCH_SEND").is_some();
     config.relevancy.tick_hz = 100;
     tweak(&mut config);
     let server = Server::bind(config).unwrap();

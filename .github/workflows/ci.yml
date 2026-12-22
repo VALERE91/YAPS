@@ -22,6 +22,8 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      # The end-to-end tests again with batched sends (sendmmsg).
+      - run: YAPS_BATCH_SEND=1 cargo test --workspace --locked --test e2e
 
   # quinn-udp's Windows path (USO/URO via WSASendMsg) is only built here.
   windows:

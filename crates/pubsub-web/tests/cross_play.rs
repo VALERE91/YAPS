@@ -43,6 +43,8 @@ async fn web_player_and_native_server_share_topics() {
         ..Config::default()
     };
     config.tls.dev = true;
+    // CI runs these tests both ways.
+    config.batch_send = std::env::var_os("YAPS_BATCH_SEND").is_some();
     let broker = Server::bind(config).unwrap();
     let quic = broker.local_addr().unwrap();
     let wt = broker.webtransport_local_addr().unwrap();
