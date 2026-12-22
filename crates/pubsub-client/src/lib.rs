@@ -32,7 +32,7 @@ pub use quinn;
 /// # Errors
 /// If the socket cannot be bound. Must be called inside a tokio runtime.
 pub fn endpoint(bind: SocketAddr, socket_buffer_bytes: usize) -> std::io::Result<quinn::Endpoint> {
-    pubsub_net::endpoint(bind, socket_buffer_bytes, None)
+    pubsub_net::endpoint(bind, socket_buffer_bytes, None, false)
 }
 /// Certificate type for [`ClientConfig::with_pinned_cert`].
 pub use rustls::pki_types::CertificateDer;

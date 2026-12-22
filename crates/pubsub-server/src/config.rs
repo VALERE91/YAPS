@@ -53,6 +53,9 @@ pub struct Config {
     pub sockets: Option<usize>,
     /// UDP socket send/receive buffer size requested from the OS (it may cap it).
     pub socket_buffer_bytes: usize,
+    /// Queue outgoing QUIC packets and send up to 64 per system call, to any mix of clients
+    /// (`sendmmsg`), instead of one call per client. Linux only; elsewhere it has no effect.
+    pub batch_send: bool,
     /// Seconds between metrics log lines; 0 disables them.
     pub metrics_interval_secs: u64,
     /// Relevancy settings.
@@ -169,6 +172,7 @@ impl Default for Config {
             send_linger_us: 1000,
             io_threads: 2,
             sockets: None,
+            batch_send: false,
             worker_threads: None,
             metrics_interval_secs: 10,
             relevancy: RelevancyConfig::default(),

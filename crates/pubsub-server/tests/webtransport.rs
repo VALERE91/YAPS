@@ -173,6 +173,8 @@ async fn browser_player_and_native_server_play_together() {
         ..Config::default()
     };
     config.tls.dev = true;
+    // CI runs these tests both ways.
+    config.batch_send = std::env::var_os("YAPS_BATCH_SEND").is_some();
     let server = Server::bind(config).unwrap();
     let quic_addr = server.local_addr().unwrap();
     let wt_addr = server.webtransport_local_addr().unwrap();

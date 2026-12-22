@@ -148,6 +148,7 @@ impl Server {
     /// # Errors
     /// If the certificate cannot be loaded, the relevancy config is invalid, or the socket
     /// cannot be bound.
+    #[allow(clippy::too_many_lines)] // one step after another
     pub fn bind(config: Config) -> Result<Self, Error> {
         let configs = crate::tls::server_config(&config)?;
         let certificate = configs.leaf;
@@ -168,6 +169,7 @@ impl Server {
                 config.socket_buffer_bytes,
                 configs.quic,
                 config.socket_count(),
+                config.batch_send,
             )?
             .into()
         };
@@ -179,6 +181,7 @@ impl Server {
                     wt.listen,
                     config.socket_buffer_bytes,
                     Some(server),
+                    config.batch_send,
                 )?)
             }
             _ => None,
