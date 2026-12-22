@@ -272,7 +272,7 @@ pub enum TopicKind {
     Spawn(ClientId),
     /// `input/{id}`.
     Input(ClientId),
-    /// `game/feed`.
+    /// `game/feed`, or `game/feed/{session}` when one broker hosts several sessions.
     Feed,
 }
 
@@ -280,7 +280,7 @@ impl TopicKind {
     /// Parses a topic name.
     #[must_use]
     pub fn parse(name: &str) -> Option<Self> {
-        if name == "game/feed" {
+        if name == "game/feed" || name.starts_with("game/feed/") {
             return Some(Self::Feed);
         }
         if let Some(id) = name.strip_prefix("input/") {
@@ -464,15 +464,187 @@ pub fn unix_us() -> u64 {
 
 /// Appends the send time ([`unix_us`]) to an encoded [`State`] (`arena-server --stamp`), so a
 /// receiver on the same host measures how old the state is when it arrives. Decoders ignore
-/// the extra 8 bytes.
+/// the extra 8 bytes. It goes last, after any [`Extra`].
 pub fn stamp(state: &mut Vec<u8>) {
     state.extend_from_slice(&unix_us().to_le_bytes());
 }
 
-/// The send time [`stamp`] appended to a state, if any.
+/// The send time [`stamp`] appended to a state carrying `extra` bytes of [`Extra`], if any.
 #[must_use]
-pub fn stamp_of(state: &[u8]) -> Option<u64> {
-    Some(u64::from_le_bytes(state.get(15..23)?.try_into().ok()?))
+pub fn stamp_of(state: &[u8], extra: usize) -> Option<u64> {
+    let at = 15 + extra;
+    (state.len() == at + 8).then_some(())?;
+    Some(u64::from_le_bytes(state.get(at..)?.try_into().ok()?))
+}
+
+/// Chunks an [`Extra`] holds at most (128 bytes).
+pub const EXTRA_CHUNKS: usize = 16;
+
+/// Extra replicated state of an entity (`--state-bytes`), standing in for what a AA game
+/// replicates beside the transform: animation, equipment, abilities. 8-byte chunks: chunk 0
+/// (animation) changes every tick while the entity moves, each other one about every two
+/// seconds. Changes come from a hash of entity, tick and chunk, so both servers produce the
+/// same changes for the same entity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Extra {
+    /// Chunk values; only the first `n` are used.
+    pub chunks: [u64; EXTRA_CHUNKS],
+    /// Chunks in use.
+    pub n: u8,
+}
+
+/// splitmix64.
+fn mix(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+impl Extra {
+    /// `bytes` of extra state for entity `id`.
+    ///
+    /// # Panics
+    /// If `bytes` is not a multiple of 8 up to 128.
+    #[must_use]
+    pub fn new(bytes: usize, id: ClientId) -> Self {
+        assert!(
+            bytes.is_multiple_of(8) && bytes <= EXTRA_CHUNKS * 8,
+            "--state-bytes must be a multiple of 8 up to 128"
+        );
+        let mut chunks = [0; EXTRA_CHUNKS];
+        for (c, v) in chunks.iter_mut().enumerate() {
+            *v = mix(u64::from(id.0) << 8 | c as u64);
+        }
+        #[allow(clippy::cast_possible_truncation)] // at most 16
+        let n = (bytes / 8) as u8;
+        Self { chunks, n }
+    }
+
+    /// Bytes in use.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        usize::from(self.n) * 8
+    }
+
+    /// No extra state.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+
+    /// One tick of change.
+    pub fn step(&mut self, id: ClientId, tick: u32, moving: bool) {
+        let n = usize::from(self.n);
+        if n > 0 && moving {
+            self.chunks[0] = self.chunks[0].wrapping_add(1);
+        }
+        for (c, v) in self.chunks.iter_mut().enumerate().take(n).skip(1) {
+            let h = mix(u64::from(id.0) << 40 ^ u64::from(tick) << 8 ^ c as u64);
+            // 1 in 64 ticks: about every two seconds at 30 Hz.
+            if h.trailing_zeros() >= 6 {
+                *v = h;
+            }
+        }
+    }
+
+    /// Appends the used chunks, little-endian.
+    pub fn put(&self, b: &mut Vec<u8>) {
+        for v in &self.chunks[..usize::from(self.n)] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+}
+
+/// NPC client ids start here, far above real clients, so NPCs reuse the player topics
+/// (`P{id}`) and code paths.
+pub const NPC_BASE: u32 = 1_000_000_000;
+
+/// Id of NPC `i` of a session (unique on a broker shared by sessions).
+#[must_use]
+pub fn npc_id(session: u32, i: u32) -> ClientId {
+    ClientId(NPC_BASE + session * 100_000 + i)
+}
+
+/// True for an id from [`npc_id`].
+#[must_use]
+pub fn is_npc(id: ClientId) -> bool {
+    id.0 >= NPC_BASE
+}
+
+/// NPCs engage players this close.
+pub const ENGAGE: f32 = 20.0;
+
+/// An NPC's AI: wanders, and fights the nearest player in line of sight within [`ENGAGE`].
+/// It produces an [`Input`] per tick, so NPCs move and shoot by the players' rules.
+#[derive(Debug, Clone)]
+pub struct Brain {
+    rng: Rng,
+    wander: Vec2,
+    wander_ticks: u32,
+}
+
+impl Brain {
+    /// Brain of NPC `id`.
+    #[must_use]
+    pub fn new(id: ClientId) -> Self {
+        Self {
+            rng: Rng::new(mix(u64::from(id.0))),
+            wander: Vec2::ZERO,
+            wander_ticks: 0,
+        }
+    }
+
+    /// This tick's input, given the positions of the living players.
+    pub fn think(&mut self, map: &[Obstacle], pos: Vec2, yaw: f32, players: &[Vec2]) -> Input {
+        if self.wander_ticks == 0 {
+            self.wander = Vec2::new(self.rng.range(-1.0, 1.0), self.rng.range(0.2, 1.0));
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let ticks = self.rng.range(30.0, 90.0) as u32;
+            self.wander_ticks = ticks;
+        }
+        self.wander_ticks -= 1;
+        // Perception: every player in range, then line of sight to the nearest candidates.
+        let target = players
+            .iter()
+            .map(|&p| (p, p.distance(pos)))
+            .filter(|&(p, d)| d < ENGAGE && d > 0.1 && ray(map, pos, (p - pos) / d, RANGE) >= d)
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((p, _)) = target {
+            return Input {
+                seq: 0,
+                mv: Vec2::new(self.wander.x, 0.0),
+                yaw: yaw_of(p - pos) + self.rng.range(-0.15, 0.15),
+                fire: self.rng.next_f32() < 0.08,
+            };
+        }
+        let blocked =
+            ray(map, pos, forward(yaw), 3.0) < 3.0 || pos.abs().max_element() > ARENA / 2.0 - 3.0;
+        let yaw = if blocked {
+            yaw_of(-pos) + self.rng.range(-1.0, 1.0)
+        } else {
+            yaw + self.wander.x * 0.05
+        };
+        Input {
+            seq: 0,
+            mv: Vec2::new(0.0, self.wander.y),
+            yaw,
+            fire: false,
+        }
+    }
+}
+
+/// Who entity `id` is: a player `P{id}` or an NPC `N{i}`, with a hue from the id.
+#[must_use]
+pub fn spawn_of(id: ClientId) -> Spawn {
+    #[allow(clippy::cast_possible_truncation)] // below 360
+    let hue = (u64::from(id.0) * 67 % 360) as u16;
+    let name = if is_npc(id) {
+        format!("N{}", (id.0 - NPC_BASE) % 100_000)
+    } else {
+        format!("P{}", id.0)
+    };
+    Spawn { hue, name }
 }
 
 /// Who a player is, retained on the root topic.
@@ -787,7 +959,10 @@ mod tests {
         assert_eq!(Spawn::decode(&sp.encode()), Some(sp));
         assert_eq!(State::decode(&[0; 14]), None);
         let mut stamped = s.encode();
-        assert_eq!(stamp_of(&stamped), None);
+        assert_eq!(stamp_of(&stamped, 0), None);
+        let extra = Extra::new(16, ClientId(3));
+        extra.put(&mut stamped);
+        assert_eq!(stamp_of(&stamped, 16), None);
         let before = unix_us();
         stamp(&mut stamped);
         assert_eq!(
@@ -795,7 +970,57 @@ mod tests {
             Some(s),
             "decoders ignore the stamp"
         );
-        assert!(stamp_of(&stamped).is_some_and(|t| t >= before && t <= unix_us()));
+        assert!(stamp_of(&stamped, 16).is_some_and(|t| t >= before && t <= unix_us()));
+        assert_eq!(stamp_of(&stamped, 0), None, "the extra length must match");
+    }
+
+    #[test]
+    fn extra_changes_like_a_game_entity() {
+        let id = ClientId(7);
+        let mut e = Extra::new(64, id);
+        assert_eq!(
+            (e.len(), e, Extra::new(64, id)),
+            (64, e, e),
+            "deterministic"
+        );
+        let start = e;
+        let mut changes = [0u32; 8];
+        for tick in 1..=300 {
+            let before = e;
+            e.step(id, tick, tick <= 150);
+            for (c, n) in changes.iter_mut().enumerate() {
+                *n += u32::from(before.chunks[c] != e.chunks[c]);
+            }
+        }
+        assert_eq!(changes[0], 150, "animation changes while moving");
+        assert!(
+            changes[1..].iter().all(|&n| (1..=15).contains(&n)),
+            "{changes:?}"
+        );
+        assert_eq!(e.chunks[8..], start.chunks[8..], "unused chunks stay");
+        let mut b = Vec::new();
+        e.put(&mut b);
+        assert_eq!(b.len(), 64);
+        assert!(Extra::new(0, id).is_empty());
+        assert!(is_npc(npc_id(3, 5)) && !is_npc(ClientId(5)));
+    }
+
+    #[test]
+    fn npcs_engage_visible_players_only() {
+        let mut b = Brain::new(npc_id(0, 1));
+        let i = b.think(&[], Vec2::ZERO, 0.0, &[Vec2::new(10.0, 0.0)]);
+        assert!(
+            (i.yaw - yaw_of(Vec2::X)).abs() <= 0.15 + 1e-4,
+            "faces the player"
+        );
+        let wall = Obstacle {
+            prop: Prop::Wall,
+            at: Vec2::new(5.0, 0.0),
+            half: Vec2::splat(1.0),
+            turned: false,
+        };
+        let far = b.think(&[wall], Vec2::ZERO, 0.0, &[Vec2::new(10.0, 0.0)]);
+        assert!(!far.fire && far.mv.x == 0.0, "no line of sight: wanders");
     }
 
     #[test]
@@ -812,6 +1037,7 @@ mod tests {
         ] {
             assert_eq!(TopicKind::parse(&k.name()), Some(k));
         }
+        assert_eq!(TopicKind::parse("game/feed/3"), Some(TopicKind::Feed));
         assert_eq!(TopicKind::parse("P42/Other"), None);
         assert_eq!(TopicKind::parse("Q1"), None);
     }
