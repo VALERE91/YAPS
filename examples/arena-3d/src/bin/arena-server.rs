@@ -13,7 +13,9 @@
 //! `--stamp` (append the send time to every state, 8 bytes, so bots measure staleness),
 //! `--npcs M` (M server-driven NPCs per session, [`arena_3d::Brain`]; each has a player's
 //! topics, ids from [`arena_3d::npc_id`]), `--state-bytes B` (B bytes of
-//! [`arena_3d::Extra`] after every state, a multiple of 8 up to 128).
+//! [`arena_3d::Extra`] after every state, a multiple of 8 up to 128), `--props N` (compare N
+//! [`arena_3d::Props`] per entity before publishing, once per entity: an engine's change
+//! detection), `--sim-rays R` (R line-of-sight rays per entity and tick).
 //!
 //! Every `--report-s` seconds (default 10) it prints one JSON line, as
 //! `arena-snapshot-server` does: players, NPCs, and
@@ -26,16 +28,16 @@
 //! `game/feed/{s}`.
 //!
 //! Usage: `arena-server --token secret [--objects] [--stamp] [--view m] [--tick-hz hz]
-//! [--npcs M] [--state-bytes B] [--report-s 10] [--sessions K --session s] [--transport quic|gns]
+//! [--npcs M] [--state-bytes B] [--props N] [--sim-rays R] [--report-s 10] [--sessions K --session s] [--transport quic|gns]
 //! [--broker addr] [--cert cert.der]`
 
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use arena_3d::{
-    Brain, COOLDOWN, DAMAGE, Extra, Input, Kill, Life, Obstacle, RANGE, RESPAWN, Rng, State,
-    TICK_HZ, TopicKind, Vec2, arena, client_config, forward, is_npc, npc_id, position, ray,
-    ray_hits, spawn_of, spawn_point, step_dt,
+    Brain, COOLDOWN, DAMAGE, Extra, Input, Kill, Life, Obstacle, Props, RANGE, RESPAWN, Rng,
+    Shadow, State, TICK_HZ, TopicKind, Vec2, arena, client_config, forward, is_npc, look_around,
+    npc_id, position, ray, ray_hits, spawn_of, spawn_point, step_dt,
 };
 use pubsub_client::{
     ClientEvent, ClientId, ObjectTypeId, Placement, Position, Reliability, Reply, Request,
@@ -74,6 +76,8 @@ struct Player {
     /// NPCs: the AI that makes their inputs.
     brain: Option<Brain>,
     extra: Extra,
+    props: Props,
+    shadow: Shadow,
 }
 
 impl Player {
@@ -92,6 +96,10 @@ struct Period {
     ticks: u32,
     sim: Duration,
     replication: Duration,
+    /// Part of `replication`: change detection, and the entities it compared.
+    compare: Duration,
+    compared: u64,
+    dirty: u64,
 }
 
 struct Server {
@@ -118,6 +126,9 @@ struct Server {
     sessions: u32,
     /// `--state-bytes`.
     state_bytes: usize,
+    /// `--props` and `--sim-rays`.
+    props: usize,
+    sim_rays: u16,
     period: Period,
 }
 
@@ -181,6 +192,8 @@ fn main() {
         session,
         sessions,
         state_bytes: arena_3d::arg_or("--state-bytes", 0),
+        props: arena_3d::arg_or("--props", 0),
+        sim_rays: arena_3d::arg_or("--sim-rays", 0),
         period: Period::default(),
     };
     for i in 0..arena_3d::arg_or("--npcs", 0) {
@@ -358,6 +371,8 @@ impl Server {
                 dead_for: None,
                 brain: is_npc(client).then(|| Brain::new(client)),
                 extra: Extra::new(self.state_bytes, client),
+                props: Props::new(self.props, client),
+                shadow: Shadow::default(),
             },
         );
     }
@@ -477,6 +492,8 @@ impl Server {
         }
         for (&id, p) in &mut self.players {
             p.extra.step(id, self.tick, p.moving);
+            p.props.step(id, self.tick);
+            std::hint::black_box(look_around(&self.map, p.pos, self.sim_rays));
         }
         for (shooter, from, dir) in shots {
             self.shoot(shooter, from, dir);
@@ -486,6 +503,14 @@ impl Server {
 
     /// Publishes every state and moves every root topic and client position in the broker.
     fn replicate(&mut self) {
+        if self.props > 0 {
+            let t = Instant::now();
+            for p in self.players.values_mut().filter(|p| p.ready) {
+                self.period.dirty += u64::from(p.shadow.update(&p.props));
+                self.period.compared += 1;
+            }
+            self.period.compare += t.elapsed();
+        }
         let objects = self.object_type.is_some();
         for p in self.players.values().filter(|p| p.ready) {
             let Some(root) = p.topics[ROOT] else {
@@ -526,6 +551,9 @@ impl Server {
             "ticks": p.ticks,
             "sim_us_per_tick": per_tick(p.sim),
             "replication_us_per_tick": per_tick(p.replication),
+            "compare_us_per_tick": per_tick(p.compare),
+            "compared_per_tick": p.compared as f64 / f64::from(p.ticks.max(1)),
+            "dirty_per_tick": p.dirty as f64 / f64::from(p.ticks.max(1)),
         });
         println!("{line}");
     }

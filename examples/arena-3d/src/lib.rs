@@ -556,6 +556,85 @@ impl Extra {
     }
 }
 
+/// Properties an engine tracks on an entity beside what the game sends (`--props N`), 8 bytes
+/// each: the memory that change detection has to read. They are compared, never sent, so the
+/// load changes CPU cost and not bytes. One in 64 changes per tick, picked by hash as in
+/// [`Extra`], so every server sees the same changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Props(Vec<u64>);
+
+impl Props {
+    /// `n` properties of entity `id`.
+    #[must_use]
+    pub fn new(n: usize, id: ClientId) -> Self {
+        // Never 0, so a new [`Shadow`] sees every property as changed.
+        Self(
+            (0..n as u64)
+                .map(|i| mix(u64::from(id.0) << 32 | i) | 1)
+                .collect(),
+        )
+    }
+
+    /// One tick of change.
+    pub fn step(&mut self, id: ClientId, tick: u32) {
+        let n = self.0.len() as u64;
+        for k in 0..n.div_ceil(64) {
+            let h = mix(u64::from(id.0) << 40 ^ u64::from(tick) << 16 ^ k);
+            #[allow(clippy::cast_possible_truncation)] // below n, a usize
+            let i = (h % n) as usize;
+            self.0[i] = h | 1;
+        }
+    }
+}
+
+/// The [`Props`] of one entity as last replicated, and which changed in the last
+/// [`Self::update`]. A classic engine keeps one per connection and entity; engines that share
+/// the work keep one per entity.
+#[derive(Debug, Clone, Default)]
+pub struct Shadow {
+    seen: Vec<u64>,
+    dirty: Vec<u64>,
+}
+
+impl Shadow {
+    /// Compares every property with the shadow, copies the changed ones and records them.
+    /// Returns how many changed; all of them the first time.
+    pub fn update(&mut self, props: &Props) -> u32 {
+        self.seen.resize(props.0.len(), 0);
+        self.dirty.clear();
+        for (now, seen) in props.0.chunks(64).zip(self.seen.chunks_mut(64)) {
+            let mut mask = 0;
+            for (i, (now, seen)) in now.iter().zip(seen).enumerate() {
+                if now != seen {
+                    *seen = *now;
+                    mask |= 1 << i;
+                }
+            }
+            self.dirty.push(mask);
+        }
+        self.dirty()
+    }
+
+    /// Properties that changed in the last update: what a connection reads when the
+    /// comparison is shared.
+    #[must_use]
+    pub fn dirty(&self) -> u32 {
+        self.dirty.iter().map(|m| m.count_ones()).sum()
+    }
+}
+
+/// `n` line-of-sight rays around an entity (`--sim-rays`): per-entity simulation work, the
+/// same in every server. Returns the summed distances, to be kept from being optimized out.
+#[must_use]
+pub fn look_around(map: &[Obstacle], pos: Vec2, n: u16) -> f32 {
+    (0..n)
+        .map(|i| {
+            let yaw = std::f32::consts::TAU * f32::from(i) / f32::from(n);
+            ray(map, pos, forward(yaw), RANGE)
+        })
+        .sum()
+}
+
 /// NPC client ids start here, far above real clients, so NPCs reuse the player topics
 /// (`P{id}`) and code paths.
 pub const NPC_BASE: u32 = 1_000_000_000;
@@ -1003,6 +1082,30 @@ mod tests {
         assert_eq!(b.len(), 64);
         assert!(Extra::new(0, id).is_empty());
         assert!(is_npc(npc_id(3, 5)) && !is_npc(ClientId(5)));
+    }
+
+    #[test]
+    fn shadows_find_the_same_changes_shared_or_per_client() {
+        let id = ClientId(7);
+        let mut p = Props::new(130, id);
+        let (mut shared, mut client) = (Shadow::default(), Shadow::default());
+        assert_eq!((shared.update(&p), client.update(&p)), (130, 130));
+        assert_eq!(shared.update(&p), 0, "nothing changed");
+        for tick in 1..=50 {
+            let before = p.clone();
+            p.step(id, tick);
+            let changed = before.0.iter().zip(&p.0).filter(|(a, b)| a != b).count();
+            assert!((1..=3).contains(&changed));
+            assert_eq!(shared.update(&p) as usize, changed);
+            assert_eq!(client.update(&p), shared.dirty());
+            assert_eq!(client.dirty, shared.dirty);
+            assert_eq!(client.seen, p.0);
+        }
+        let mut none = Props::new(0, id);
+        none.step(id, 1);
+        assert_eq!(Shadow::default().update(&none), 0);
+        assert!(look_around(&arena(), Vec2::new(3.0, 3.0), 4) > 0.0);
+        assert!(look_around(&[], Vec2::ZERO, 0).abs() < f32::EPSILON);
     }
 
     #[test]

@@ -71,6 +71,10 @@ couple of seconds) to every state. Give the bots the same `--state-bytes`, so th
 stamp. The server prints, every `--report-s` seconds, a JSON line with its mean simulation
 and replication (publishing) time per tick.
 
+An engine's own costs: `--props N` compares N 8-byte properties per entity with their last
+published values before publishing (`arena_3d::Props`, `Shadow`; compared, never sent), and
+`--sim-rays R` casts R line-of-sight rays per entity and tick.
+
 ### Broker XOR delta
 
 With `xor_delta_keyframe = K` in the broker's config, the broker delta-codes plain
